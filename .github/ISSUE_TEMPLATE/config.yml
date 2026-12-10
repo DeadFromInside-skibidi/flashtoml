@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Manifest & CLI Reference
+    url: https://github.com/DeadFromInside-skibidi/flashtoml/blob/main/README.md
+    about: Supported partition types and output formats

@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a firmware.toml compilation, LittleFS/FAT12, UF2/HEX/DFU, or verification bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Host OS, MCU target & versions
+      description: Output of `python --version` and `flashtoml --version`, plus MCU/bootloader
+      placeholder: "Windows 11, Python 3.12, flashtoml 0.1.0, RP2040"
+    validations:
+      required: true
+
+  - type: textarea
+    id: manifest
+    attributes:
+      label: Manifest (`firmware.toml`)
+      render: toml
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Build / Verify Output
+      render: text
+    validations:
+      required: true
