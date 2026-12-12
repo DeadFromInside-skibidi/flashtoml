@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 LFS_VERSION = 0x00020001
 LFS_NAME_MAX = 255
@@ -157,13 +157,21 @@ def build_littlefs_image(
 
     root = _DirNode("/")
     for path, content in sorted(files.items()):
-        parts = [p for p in path.replace("\\", "/").split("/") if p]
-        if not parts:
-            continue
+        parts = path.replace("\\", "/").strip("/").split("/")
+        if not parts or parts == [""]:
+            raise ValueError(f"Empty LittleFS path: {path!r}")
+        for comp in parts:
+            if not comp or comp in (".", ".."):
+                raise ValueError(f"Invalid LittleFS path component {comp!r} in {path!r}")
         cur = root
         for comp in parts[:-1]:
+            if comp in cur.files:
+                raise ValueError(f"LittleFS path conflict: {comp!r} is both a file and a directory")
             cur = cur.subdirs.setdefault(comp, _DirNode(comp))
-        cur.files[parts[-1]] = bytes(content)
+        leaf = parts[-1]
+        if leaf in cur.subdirs:
+            raise ValueError(f"LittleFS path conflict: {leaf!r} is both a directory and a file")
+        cur.files[leaf] = bytes(content)
 
     all_dirs: List[_DirNode] = []
 
@@ -190,6 +198,8 @@ def build_littlefs_image(
 
     # Build metadata entries for each directory
     dir_blocks: Dict[int, bytes] = {}
+    root_entries: List[Tuple[int, int, int, bytes]] = []
+    root_tail: Tuple[int, int] = (0xFFFFFFFF, 0xFFFFFFFF)
     for idx_d, d in enumerate(all_dirs):
         entries: List[Tuple[int, int, int, bytes]] = []
         id_counter = 0
@@ -230,7 +240,6 @@ def build_littlefs_image(
             id_counter += 1
 
         tail = all_dirs[idx_d + 1].pair if idx_d + 1 < len(all_dirs) else (0xFFFFFFFF, 0xFFFFFFFF)
-        # Temporarily store raw entry list for root so block_count can be patched
         if d is root:
             root_entries = entries
             root_tail = tail
@@ -285,14 +294,18 @@ def build_littlefs_from_dir(host_dir: str, block_size: int = 4096, block_count: 
 # ---------------------------------------------------------------------------
 
 
-def _parse_mdir_block(blk: bytes) -> Tuple[int, List[Tuple[int, int, bytes]], Optional[Tuple[int, int]]]:
+def _parse_mdir_block(
+    blk: bytes,
+) -> Tuple[int, List[Tuple[int, int, bytes]], Optional[Tuple[int, int]]]:
+    if len(blk) < 4:
+        raise ValueError("LittleFS metadata block shorter than 4 bytes")
     rev = struct.unpack_from("<I", blk, 0)[0]
     if rev == 0xFFFFFFFF:
         raise ValueError("erased metadata block")
     pos = 4
     prev_tag = 0xFFFFFFFF
     tags: List[Tuple[int, int, bytes]] = []
-    tail: Optional[Tuple[int, int]] = None
+    soft_tail: Optional[Tuple[int, int]] = None
     last_commit_crc_ok = False
     pending_tags: List[Tuple[int, int, bytes]] = []
     commit_start = 0
@@ -325,32 +338,37 @@ def _parse_mdir_block(blk: bytes) -> Tuple[int, List[Tuple[int, int, bytes]], Op
             continue
         pos += size
         prev_tag = tag
-        if (typ & 0x7FE) == LFS_TYPE_TAIL and size == 8:
-            tail = struct.unpack("<II", payload)
+        if typ == LFS_TYPE_TAIL and size == 8:
+            soft_tail = struct.unpack("<II", payload)
+        elif typ == LFS_TYPE_HARDTAIL and size == 8:
+            # Global metadata thread link (not part of this directory's contents)
+            pass
         else:
             pending_tags.append((typ, id_, payload))
 
     if not last_commit_crc_ok:
         raise ValueError("no valid CRC commit found in metadata block")
-    return rev, tags, tail
+    return rev, tags, soft_tail
 
 
-def _read_ctz_file(img: bytes, block_size: int, head_blk: int, file_size: int) -> bytes:
+def _read_ctz_file(img: bytes, block_size: int, block_count: int, head_blk: int, file_size: int) -> bytes:
     if file_size == 0:
         return b""
-    # Compute block count forward from file_size using exact CTZ header sizes
     pos = 0
     idx = 0
     while pos < file_size:
         skips = _ctz_skip_count(idx)
-        pos += block_size - skips * 4
+        cap = block_size - skips * 4
+        if cap <= 0:
+            raise ValueError("LittleFS block_size too small for CTZ file")
+        pos += cap
         idx += 1
     nblocks = idx
 
     chain: List[int] = [0] * nblocks
     cur = head_blk
     for i in range(nblocks - 1, -1, -1):
-        if cur * block_size + block_size > len(img):
+        if cur >= block_count or cur * block_size + block_size > len(img):
             raise ValueError(f"CTZ block {cur} out of bounds")
         chain[i] = cur
         if i == 0:
@@ -362,7 +380,6 @@ def _read_ctz_file(img: bytes, block_size: int, head_blk: int, file_size: int) -
         ptrs = struct.unpack_from(f"<{skips}I", blk, 0)
         cur = ptrs[0]
 
-    # Verify all higher skip-list pointers match the block chain
     for i in range(1, nblocks):
         skips = _ctz_skip_count(i)
         blk = img[chain[i] * block_size: (chain[i] + 1) * block_size]
@@ -380,18 +397,57 @@ def _read_ctz_file(img: bytes, block_size: int, head_blk: int, file_size: int) -
     return bytes(out[:file_size])
 
 
-def read_littlefs_image(img: bytes, block_size: int = 4096) -> LittleFsInfo:
-    """Parse and verify a LittleFS v2 image, returning superblock, dirs, and files."""
-    if len(img) < block_size * 2:
+def _detect_littlefs_block_size(img: bytes) -> Optional[int]:
+    """Probe block 0 (or fallback common block sizes) to discover superblock ``block_size``."""
+    try:
+        _rev, tags, _tail = _parse_mdir_block(img[: min(len(img), 65536)])
+        by_id: Dict[int, Dict[int, bytes]] = {}
+        for typ, id_, payload in tags:
+            by_id.setdefault(id_, {})[typ] = payload
+        sb_entry = by_id.get(0, {})
+        if sb_entry.get(LFS_TYPE_SUPERBLOCK) == b"littlefs" and len(sb_entry.get(LFS_TYPE_INLINESTRUCT, b"")) == 24:
+            _ver, bs, _bcnt, _nmax, _fmax, _amax = struct.unpack("<IIIIII", sb_entry[LFS_TYPE_INLINESTRUCT])
+            if bs >= 128 and (bs & (bs - 1)) == 0:
+                return bs
+    except ValueError:
+        pass
+    # Block 0 might be erased while block 1 holds the active superblock
+    for candidate in (4096, 2048, 1024, 512, 256, 8192, 128):
+        if len(img) >= candidate * 2:
+            try:
+                _rev, tags, _tail = _parse_mdir_block(img[candidate: candidate * 2])
+                by_id = {}
+                for typ, id_, payload in tags:
+                    by_id.setdefault(id_, {})[typ] = payload
+                sb_entry = by_id.get(0, {})
+                if sb_entry.get(LFS_TYPE_SUPERBLOCK) == b"littlefs" and len(sb_entry.get(LFS_TYPE_INLINESTRUCT, b"")) == 24:
+                    _ver, bs, _bcnt, _nmax, _fmax, _amax = struct.unpack("<IIIIII", sb_entry[LFS_TYPE_INLINESTRUCT])
+                    if bs == candidate:
+                        return bs
+            except ValueError:
+                continue
+    return None
+
+
+def read_littlefs_image(img: bytes, block_size: Optional[int] = None) -> LittleFsInfo:
+    """Parse and verify a LittleFS v2 image, auto-detecting *block_size* if omitted."""
+    if len(img) < 256:
         raise ValueError("LittleFS image too small")
+    bs_use = block_size if block_size is not None else _detect_littlefs_block_size(img)
+    if bs_use is None:
+        raise ValueError("Missing LittleFS superblock in root metadata pair")
+    if bs_use < 128 or (bs_use & (bs_use - 1)) != 0:
+        raise ValueError(f"Invalid LittleFS block_size {bs_use}")
+    if len(img) < bs_use * 2:
+        raise ValueError("LittleFS image shorter than 2 metadata blocks")
 
     def read_pair(pair: Tuple[int, int]) -> Tuple[int, List[Tuple[int, int, bytes]], Optional[Tuple[int, int]]]:
         best = None
         last_err: Optional[Exception] = None
         for bno in pair:
-            if bno == 0xFFFFFFFF or (bno + 1) * block_size > len(img):
+            if bno == 0xFFFFFFFF or (bno + 1) * bs_use > len(img):
                 continue
-            blk = img[bno * block_size: (bno + 1) * block_size]
+            blk = img[bno * bs_use: (bno + 1) * bs_use]
             try:
                 parsed = _parse_mdir_block(blk)
                 if best is None or parsed[0] > best[0]:
@@ -409,35 +465,55 @@ def read_littlefs_image(img: bytes, block_size: int = 4096) -> LittleFsInfo:
     sb_entry = by_id.get(0, {})
     if sb_entry.get(LFS_TYPE_SUPERBLOCK) != b"littlefs" or LFS_TYPE_INLINESTRUCT not in sb_entry:
         raise ValueError("Missing LittleFS superblock in root metadata pair")
-    ver, bs, bcnt, nmax, fmax, amax = struct.unpack("<IIIIII", sb_entry[LFS_TYPE_INLINESTRUCT])
-    if bs != block_size:
-        raise ValueError(f"LittleFS superblock block_size {bs} != expected {block_size}")
+    sb_raw = sb_entry[LFS_TYPE_INLINESTRUCT]
+    if len(sb_raw) != 24:
+        raise ValueError(f"Invalid LittleFS superblock length {len(sb_raw)} (expected 24)")
+    ver, bs, bcnt, nmax, fmax, amax = struct.unpack("<IIIIII", sb_raw)
+    if bs != bs_use:
+        raise ValueError(f"LittleFS superblock block_size {bs} != expected {bs_use}")
+    if (ver >> 16) != 2:
+        raise ValueError(f"Unsupported LittleFS major version {ver >> 16} (expected 2)")
+    if len(img) != bs * bcnt:
+        raise ValueError(f"LittleFS image size {len(img)} != superblock size {bs}*{bcnt}={bs * bcnt}")
     sb = LittleFsSuperblock(ver, bs, bcnt, nmax, fmax, amax)
     info = LittleFsInfo(superblock=sb, dirs=["/"])
+    visited_pairs: Set[Tuple[int, int]] = set()
 
-    def walk_dir(prefix: str, pair: Tuple[int, int]) -> None:
-        _r, dtags, _t = read_pair(pair)
-        entries: Dict[int, Dict[int, bytes]] = {}
-        for typ, id_, payload in dtags:
-            entries.setdefault(id_, {})[typ] = payload
-        for id_ in sorted(entries):
-            if pair == (0, 1) and id_ == 0:
-                continue
-            item = entries[id_]
-            if LFS_TYPE_DIR in item and LFS_TYPE_DIRSTRUCT in item:
-                name = item[LFS_TYPE_DIR].decode("utf-8")
-                sub_pair = struct.unpack("<II", item[LFS_TYPE_DIRSTRUCT])
-                sub_path = (prefix.rstrip("/") + "/" + name)
-                info.dirs.append(sub_path)
-                walk_dir(sub_path, sub_pair)
-            elif LFS_TYPE_REG in item:
-                name = item[LFS_TYPE_REG].decode("utf-8")
-                fpath = prefix.rstrip("/") + "/" + name
-                if LFS_TYPE_INLINESTRUCT in item:
-                    info.files[fpath] = item[LFS_TYPE_INLINESTRUCT]
-                elif LFS_TYPE_CTZSTRUCT in item:
-                    head_blk, fsize = struct.unpack("<II", item[LFS_TYPE_CTZSTRUCT])
-                    info.files[fpath] = _read_ctz_file(img, bs, head_blk, fsize)
+    def walk_dir(prefix: str, start_pair: Tuple[int, int]) -> None:
+        cur_pair: Optional[Tuple[int, int]] = start_pair
+        while cur_pair is not None and cur_pair != (0xFFFFFFFF, 0xFFFFFFFF):
+            if cur_pair in visited_pairs:
+                raise ValueError(f"LittleFS directory cycle at pair {cur_pair}")
+            if max(cur_pair) >= bcnt:
+                raise ValueError(f"LittleFS directory pair {cur_pair} exceeds block_count {bcnt}")
+            visited_pairs.add(cur_pair)
+            _r, dtags, soft_tail = read_pair(cur_pair)
+            entries: Dict[int, Dict[int, bytes]] = {}
+            for typ, id_, payload in dtags:
+                entries.setdefault(id_, {})[typ] = payload
+            for id_ in sorted(entries):
+                if cur_pair == (0, 1) and id_ == 0:
+                    continue
+                item = entries[id_]
+                if LFS_TYPE_DIR in item and LFS_TYPE_DIRSTRUCT in item:
+                    if len(item[LFS_TYPE_DIRSTRUCT]) != 8:
+                        raise ValueError(f"Invalid LittleFS dirstruct length in {prefix}")
+                    name = item[LFS_TYPE_DIR].decode("utf-8")
+                    sub_pair = struct.unpack("<II", item[LFS_TYPE_DIRSTRUCT])
+                    sub_path = prefix.rstrip("/") + "/" + name
+                    info.dirs.append(sub_path)
+                    walk_dir(sub_path, sub_pair)
+                elif LFS_TYPE_REG in item:
+                    name = item[LFS_TYPE_REG].decode("utf-8")
+                    fpath = prefix.rstrip("/") + "/" + name
+                    if LFS_TYPE_INLINESTRUCT in item:
+                        info.files[fpath] = item[LFS_TYPE_INLINESTRUCT]
+                    elif LFS_TYPE_CTZSTRUCT in item:
+                        if len(item[LFS_TYPE_CTZSTRUCT]) != 8:
+                            raise ValueError(f"Invalid LittleFS ctzstruct length for {fpath}")
+                        head_blk, fsize = struct.unpack("<II", item[LFS_TYPE_CTZSTRUCT])
+                        info.files[fpath] = _read_ctz_file(img, bs, bcnt, head_blk, fsize)
+            cur_pair = soft_tail
 
     walk_dir("/", (0, 1))
     return info

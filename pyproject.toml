@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashtoml"
-version = "0.1.0"
+version = "0.2.0"
 description = "Declarative TOML embedded firmware partition, ELF, UF2, Intel HEX, DFU, FAT12, and LittleFS v2 image compiler"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,7 @@ dependencies = [
 
 [project.scripts]
 flashtoml = "flashtoml.__main__:main"
+flashtoml-gui = "flashtoml.gui:launch_gui"
 
 [tool.setuptools.packages.find]
 include = ["flashtoml*"]
