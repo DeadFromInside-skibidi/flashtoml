@@ -47,10 +47,36 @@ class FlashTomlApp:
 
         self._queue: queue.Queue[Tuple[str, bool, Any]] = queue.Queue()
         self._busy = False
+        self._after_id: Optional[str] = None
 
         self.status_var = tk.StringVar(value="Ready.")
         self._build_ui()
-        self.root.after(60, self._poll_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._after_id = self.root.after(60, self._poll_queue)
+
+    def _on_close(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.root.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        self.root.destroy()
+
+    @staticmethod
+    def _make_log(parent: tk.Widget, height: int) -> tk.Text:
+        frame = ttk.Frame(parent)
+        frame.pack(fill=tk.BOTH, expand=True)
+        box = tk.Text(frame, height=height, font=("Consolas", 9), wrap=tk.NONE)
+        ysb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=box.yview)
+        xsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=box.xview)
+        box.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        box.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        return box
 
     def _build_ui(self) -> None:
         nb = ttk.Notebook(self.root)
@@ -85,8 +111,7 @@ class FlashTomlApp:
         ttk.Button(btns, text="Build Firmware", command=lambda: self._run_build(False)).pack(side=tk.LEFT)
 
         ttk.Label(tab, text="Partition Layout & Output:", style="Header.TLabel").pack(anchor=tk.W, pady=(0, 4))
-        self.build_log = scrolledtext.ScrolledText(tab, height=20, font=("Consolas", 9), wrap=tk.NONE)
-        self.build_log.pack(fill=tk.BOTH, expand=True)
+        self.build_log = self._make_log(tab, 20)
 
     # ------------------------------------------------------------------
     # Tab 2: Inspect, Verify & Extract
@@ -111,8 +136,7 @@ class FlashTomlApp:
         ttk.Button(opts, text="Verify", command=self._run_verify).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(opts, text="Extract To…", command=self._run_extract).pack(side=tk.LEFT)
 
-        self.inspect_log = scrolledtext.ScrolledText(tab, height=20, font=("Consolas", 9), wrap=tk.NONE)
-        self.inspect_log.pack(fill=tk.BOTH, expand=True)
+        self.inspect_log = self._make_log(tab, 20)
 
     # ------------------------------------------------------------------
     # Tab 3: Convert
@@ -164,24 +188,23 @@ class FlashTomlApp:
         ttk.Entry(dfu_row, textvariable=self.conv_pid_var, width=8).pack(side=tk.LEFT, padx=(4, 12))
         ttk.Button(dfu_row, text="Convert", command=self._run_convert).pack(side=tk.LEFT)
 
-        self.conv_log = scrolledtext.ScrolledText(tab, height=16, font=("Consolas", 9), wrap=tk.NONE)
-        self.conv_log.pack(fill=tk.BOTH, expand=True)
+        self.conv_log = self._make_log(tab, 16)
 
     # ------------------------------------------------------------------
     # Dialogs & Thread Plumbing (all Tk reads on main thread!)
     # ------------------------------------------------------------------
     def _pick_manifest(self) -> None:
-        p = filedialog.askopenfilename(title="Select firmware.toml", filetypes=[("TOML", "*.toml"), ("All", "*.*")])
+        p = filedialog.askopenfilename(parent=self.root, title="Select firmware.toml", filetypes=[("TOML", "*.toml"), ("All", "*.*")])
         if p:
             self.manifest_var.set(p)
 
     def _init_starter(self) -> None:
-        d = filedialog.askdirectory(title="Select folder for starter firmware.toml")
+        d = filedialog.askdirectory(parent=self.root, title="Select folder for starter firmware.toml")
         if not d:
             return
         mp = os.path.join(d, "firmware.toml")
         if os.path.exists(mp):
-            messagebox.showerror("Already exists", f"{mp} already exists.")
+            messagebox.showerror("Already exists", f"{mp} already exists.", parent=self.root)
             return
         with open(mp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(_STARTER_TOML)
@@ -190,6 +213,7 @@ class FlashTomlApp:
 
     def _pick_artifact(self) -> None:
         p = filedialog.askopenfilename(
+            parent=self.root,
             title="Select firmware artifact",
             filetypes=[
                 ("Firmware files", "*.uf2 *.hex *.dfu *.elf *.bin *.lfs *.fat *.toml"),
@@ -201,6 +225,7 @@ class FlashTomlApp:
 
     def _pick_conv_in(self) -> None:
         p = filedialog.askopenfilename(
+            parent=self.root,
             title="Select input firmware",
             filetypes=[("Firmware files", "*.elf *.bin *.hex *.uf2 *.dfu"), ("All", "*.*")],
         )
@@ -209,13 +234,13 @@ class FlashTomlApp:
 
     def _pick_conv_out(self) -> None:
         fmt = self.conv_fmt_var.get().strip() or "uf2"
-        p = filedialog.asksaveasfilename(title="Save converted image", defaultextension=f".{fmt}")
+        p = filedialog.asksaveasfilename(parent=self.root, title="Save converted image", defaultextension=f".{fmt}")
         if p:
             self.conv_out_var.set(p)
 
     def _start_worker(self, tag: str, fn: Callable[[], str]) -> None:
         if self._busy:
-            messagebox.showinfo("Busy", "An operation is already running.")
+            messagebox.showinfo("Busy", "An operation is already running.", parent=self.root)
             return
         self._busy = True
         self.status_var.set("Working…")
@@ -244,7 +269,7 @@ class FlashTomlApp:
                 self.status_var.set("Done." if ok else f"Error: {payload}")
         except queue.Empty:
             pass
-        self.root.after(60, self._poll_queue)
+        self._after_id = self.root.after(60, self._poll_queue)
 
     def _run_build(self, dry_run: bool) -> None:
         manifest = self.manifest_var.get().strip()
